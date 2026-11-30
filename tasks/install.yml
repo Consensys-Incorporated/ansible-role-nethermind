@@ -70,7 +70,6 @@
     owner: "{{ nethermind_user }}"
     group: "{{ nethermind_group }}"
     mode: '0755'
-    recurse: true
   loop:
     - "{{ nethermind_base_dir }}"
     - "{{ nethermind_install_dir }}"
@@ -78,11 +77,7 @@
     - "{{ nethermind_config_dir }}"
     - "{{ nethermind_data_dir }}"
   become: true
-
-- name: Ownership init marker
-  ansible.builtin.stat:
-    path: "{{ nethermind_data_dir }}/.ownership_initialized"
-  register: ownership_marker
+  register: nethermind_dirs
 
 - name: Setup logrotate
   ansible.builtin.template:
@@ -110,27 +105,45 @@
     - nethermind_systemd_stopped is defined
     - nethermind_systemd_stopped.state | default('') == "stopped"
 
-- name: install | Initialize data directory ownership
-  block:
-    - name: One-time recursive ownership of data dir
-      ansible.builtin.file:
-        path: "{{ nethermind_data_dir }}"
-        state: directory
-        owner: "{{ nethermind_user }}"
-        group: "{{ nethermind_group }}"
-        mode: '0755'
-        recurse: true
-      become: true
+# The nethermind user and group have fixed IDs (nethermind_uid, nethermind_gid), so these directories stay correctly
+# owned. They are only re-owned when a file isn't, e.g. a data volume restored from a snapshot taken before the IDs
+# were fixed. A recursive chown on every run walks the live database and fails when the client deletes a file mid-
+# walk.
+- name: install | Find files not owned by the nethermind user
+  ansible.builtin.command:
+    argv:
+      - find
+      - "{{ item }}"
+      - (
+      - "!"
+      - -uid
+      - "{{ nethermind_uid }}"
+      - -o
+      - "!"
+      - -gid
+      - "{{ nethermind_gid }}"
+      - )
+      - -print
+      - -quit
+  loop: "{{ nethermind_dirs.results | map(attribute='item') | list }}"
+  register: nethermind_misowned
+  changed_when: false
+  # 1: a file was deleted while find was walking the directory
+  failed_when: nethermind_misowned.rc not in [0, 1]
+  become: true
 
-    - name: Record that ownership was initialized
-      ansible.builtin.copy:
-        dest: "{{ nethermind_data_dir }}/.ownership_initialized"
-        content: "initialized: {{ ansible_date_time.iso8601 }}"
-        owner: "{{ nethermind_user }}"
-        group: "{{ nethermind_group }}"
-        mode: '0644'
-      become: true
-  when: not ownership_marker.stat.exists
+- name: install | Fix ownership of directories with files not owned by the nethermind user
+  ansible.builtin.file:
+    path: "{{ item.item }}"
+    state: directory
+    owner: "{{ nethermind_user }}"
+    group: "{{ nethermind_group }}"
+    recurse: true
+  loop: "{{ nethermind_misowned.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.stdout | length > 0
+  become: true
 
 - name: Extract nethermind binary to install directory
   ansible.builtin.unarchive:
